@@ -64,7 +64,7 @@ class ApprovalPolicy(unittest.TestCase):
         prompt = Mock(return_value='accept')
         setattr(gate, 'request_elicitation_consent', prompt)
         with patch.object(self.plugin, 'SlackService', return_value=fake), patch.dict(
-                sys.modules, {'tools.approval_prompt': gate}):
+                sys.modules, {'tools.approval_prompt': gate, 'approval': ModuleType('approval'), 'approval.prompt': gate}):
             out = json.loads(handler(args))
         self.assertEqual(args, before, 'handler must not mutate caller arguments')
         return out, prompt, fake
@@ -112,7 +112,7 @@ class ApprovalPolicy(unittest.TestCase):
                 fixture.log.unlink(missing_ok=True)
                 client = fixture.client(responses)
                 with patch.object(self.plugin, 'SlackService', return_value=client), patch.dict(
-                        sys.modules, {'tools.approval_prompt': gate}):
+                        sys.modules, {'tools.approval_prompt': gate, 'approval': ModuleType('approval'), 'approval.prompt': gate}):
                     out = json.loads(handler(args))
                 self.assertEqual(out['success'], success, out)
                 calls = [json.loads(line)[0] for line in fixture.log.read_text().splitlines()] if fixture.log.exists() else []
@@ -133,7 +133,7 @@ class ApprovalPolicy(unittest.TestCase):
         fake.write.side_effect = write
         args = {'action': 'post', 'channel': 'C0123456789', 'text': 'hello'}
         with patch.object(self.plugin, 'SlackService', return_value=fake), patch.dict(
-                sys.modules, {'tools.approval_prompt': gate}):
+                sys.modules, {'tools.approval_prompt': gate, 'approval': ModuleType('approval'), 'approval.prompt': gate}):
             first = json.loads(handler(dict(args, explicit_user_request='Post hello now.')))
             second = json.loads(handler(args))
         self.assertTrue(first['success'])

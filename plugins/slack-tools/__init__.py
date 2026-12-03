@@ -31,7 +31,10 @@ def register(ctx):
 
     def consent(preview):
         try:
-            from tools.approval_prompt import request_elicitation_consent
+            try:  # Hermes >= 0.23 moved the approval prompt into the approval package
+                from approval.prompt import request_elicitation_consent
+            except ImportError:
+                from tools.approval_prompt import request_elicitation_consent
             answer = request_elicitation_consent(preview, 'Slack action as the sapi human user. Approve only this exact target and body.',
                                                  surface='slack-tools', title='Confirm Slack write?')
         except Exception:

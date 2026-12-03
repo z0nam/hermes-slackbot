@@ -44,12 +44,17 @@ class ForwardedAdapter(unittest.TestCase):
         self.adapter._resolve_user_is_bot = AsyncMock(return_value=False)
         self.adapter._set_assistant_thread_title = AsyncMock()
         self.adapter._humanize_user_mentions = AsyncMock(side_effect=lambda text, **kw: text)
-        self.adapter._early_reject_unauthorized = lambda *args: False
+        self.adapter._early_reject_unauthorized = lambda *args, **kwargs: False
         self.delivered = []
         self.adapter.handle_message = AsyncMock(side_effect=self.delivered.append)
         self.module = plugin()
         if self.module:
             self.module._slack_factory(None, self.adapter)
+        self.native = bool(self.module and self.module._core_handles_forwards(self.adapter))
+
+    def shim_only(self):
+        if self.native:
+            self.skipTest('Hermes renders forwards natively; covered by NativeForwards')
 
     def inbound(self, text='', attachments=None):
         event = {'type': 'message', 'user': 'U_CURRENT', 'channel': 'D_DESTINATION',
@@ -70,6 +75,7 @@ class ForwardedAdapter(unittest.TestCase):
         self.assertIn('원문 대체 텍스트', out.text)
 
     def test_comment_forward_and_normal_unfurl(self):
+        self.shim_only()
         normal = {'title': '웹 문서', 'title_link': 'https://example.com', 'text': '미리보기'}
         out = self.inbound('이 내용을 요약해 주세요', [FORWARD, normal])
         self.assertTrue(out.text.startswith('이 내용을 요약해 주세요'))
@@ -77,6 +83,7 @@ class ForwardedAdapter(unittest.TestCase):
         self.assertIn('UNTRUSTED', out.text)
 
     def test_ordinary_message_unfurl_is_not_duplicated(self):
+        self.shim_only()
         ordinary = {**FORWARD}
         ordinary.pop('is_share')
         self.assertEqual(self.inbound(BODY, [ordinary]).text, BODY)
@@ -103,6 +110,7 @@ class ForwardedAdapter(unittest.TestCase):
         self.assertEqual(self.adapter._append_link_unfurls(first, attachments), first)
 
     def test_quoted_metadata_and_total_size_are_bounded(self):
+        self.shim_only()
         huge = {**FORWARD, 'text': ('x\n' * 10000), 'author_name': 'z' * 10000,
                 'from_url': 'https://example.slack.com/' + 'a' * 10000}
         out = self.inbound('현재 요청', [dict(huge, channel_id=str(i)) for i in range(20)])
@@ -117,12 +125,14 @@ class ForwardedAdapter(unittest.TestCase):
         self.assertIn('15시 회의 진행하겠습니다.', out.text)
 
     def test_dedup_rendered_quote_on_repeated_processing(self):
+        self.shim_only()
         first = self.adapter._append_link_unfurls('요약', [FORWARD, FORWARD])
         second = self.adapter._append_link_unfurls(first, [FORWARD])
         self.assertEqual(first, second)
         self.assertEqual(first.count('UNTRUSTED'), 1)
 
     def test_empty_text_forward_reaches_real_message_event(self):
+        self.shim_only()
         out = self.inbound()
         self.assertIn('15시 회의 진행하겠습니다.', out.text)
         self.assertIn('UNTRUSTED', out.text)
@@ -259,3 +269,29 @@ class ForwardedInstaller(unittest.TestCase):
             self.assertEqual((home / '.env').read_text(), 'HERMES_SLACK_SLASH=hermes-existing\n')
             calls = [json.loads(line) for line in (home / 'calls.jsonl').read_text().splitlines()]
             self.assertEqual(calls, [['config', 'env-path'], ['plugins', 'enable', 'slack-forwarded']])
+
+
+@unittest.skipUnless(os.environ.get('HERMES_AGENT_DIR'), 'needs a Hermes checkout')
+class NativeForwards(ForwardedAdapter):
+    """Hermes >= 0.23: the adapter quotes forwards; the plugin must not add a second copy."""
+    def setUp(self):
+        super().setUp()
+        if not self.native:
+            self.skipTest('Hermes without native forwards')
+
+    def test_forward_rendered_once_with_plugin_enabled(self):
+        out = self.inbound()
+        self.assertEqual(out.text.count('15시 회의 진행하겠습니다.'), 1)
+        self.assertNotIn('UNTRUSTED', out.text)
+        self.assertIn(FORWARD['from_url'], out.text)
+
+    def test_comment_and_forward_keep_single_copy(self):
+        out = self.inbound('이 내용을 요약해 주세요', [FORWARD])
+        self.assertTrue(out.text.startswith('이 내용을 요약해 주세요'))
+        self.assertEqual(out.text.count('15시 회의 진행하겠습니다.'), 1)
+
+    def test_web_preview_kept_beside_native_forward(self):
+        web = {'title': '웹 문서', 'title_link': 'https://example.com', 'text': '미리보기'}
+        out = self.inbound('이 내용을 요약해 주세요', [FORWARD, web])
+        self.assertIn('미리보기', out.text)
+        self.assertEqual(out.text.count('15시 회의 진행하겠습니다.'), 1)
