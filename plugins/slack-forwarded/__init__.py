@@ -114,12 +114,10 @@ def _slack_factory(app, adapter):
         for attachment in attachments:
             if not isinstance(attachment, dict):
                 continue
-            if native:
+            if native and (attachment.get('is_share') or attachment.get('is_msg_unfurl')):
                 # Hermes quotes forwards and linked messages itself; pass them through untouched.
-                if attachment.get('is_share') or attachment.get('is_msg_unfurl'):
-                    normal.append(attachment)
-                    continue
-            elif attachment.get('is_msg_unfurl') is True and attachment.get('is_share') is True:
+                normal.append(attachment)
+            elif not native and attachment.get('is_msg_unfurl') is True and attachment.get('is_share') is True:
                 quote = _quote(attachment)
                 if not quote or quote in seen:
                     continue

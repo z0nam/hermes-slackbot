@@ -289,3 +289,9 @@ class NativeForwards(ForwardedAdapter):
         out = self.inbound('이 내용을 요약해 주세요', [FORWARD])
         self.assertTrue(out.text.startswith('이 내용을 요약해 주세요'))
         self.assertEqual(out.text.count('15시 회의 진행하겠습니다.'), 1)
+
+    def test_web_preview_kept_beside_native_forward(self):
+        web = {'title': '웹 문서', 'title_link': 'https://example.com', 'text': '미리보기'}
+        out = self.inbound('이 내용을 요약해 주세요', [FORWARD, web])
+        self.assertIn('미리보기', out.text)
+        self.assertEqual(out.text.count('15시 회의 진행하겠습니다.'), 1)
