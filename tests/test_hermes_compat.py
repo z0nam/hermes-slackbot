@@ -33,7 +33,10 @@ import json, os
 from hermes_cli.plugins import discover_plugins
 from tools.registry import registry
 from gateway.session import _slack_tools_loaded, _SLACK_TOOLS_NOTE
-from tools.approval_prompt import request_elicitation_consent
+try:
+    from approval.prompt import request_elicitation_consent
+except ImportError:
+    from tools.approval_prompt import request_elicitation_consent
 assert callable(request_elicitation_consent)
 discover_plugins()
 entries = [registry.get_entry(n) for n in ('sapi_slack_read', 'sapi_slack_write')]
@@ -90,8 +93,13 @@ adapter._wire_plugin_handlers(app)
 wrapped = adapter._append_link_unfurls
 adapter._wire_plugin_handlers(app)
 assert wrapped is adapter._append_link_unfurls
+import sys
+native = callable(getattr(sys.modules[SlackAdapter.__module__], 'append_forwards', None))
 out = wrapped('', [{'is_msg_unfurl': True, 'is_share': True, 'text': 'offline forward'}])
-assert 'offline forward' in out and 'UNTRUSTED' in out, out
+if native:  # Hermes quotes forwards itself (append_forwards); the shim must not add a copy
+    assert out == '', out
+else:
+    assert 'offline forward' in out and 'UNTRUSTED' in out, out
 assert list(app.commands) == ['/hermes-offline'], app.commands
 assert SlackAdapter._append_link_unfurls('', [{'is_msg_unfurl': True, 'is_share': True, 'text': 'offline forward'}]) == ''
 print(json.dumps({'plugins': sorted(names), 'command': list(app.commands), 'forward_visible': True,

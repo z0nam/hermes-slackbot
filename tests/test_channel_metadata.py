@@ -201,7 +201,7 @@ class ChannelMetadata(unittest.TestCase):
                     prompt = Mock(side_effect=answer) if isinstance(answer, Exception) else Mock(return_value=answer)
                     setattr(gate, 'request_elicitation_consent', prompt)
                     with patch.object(policy.plugin, 'SlackService', return_value=client), patch.dict(
-                            sys.modules, {'tools.approval_prompt': gate}):
+                            sys.modules, {'tools.approval_prompt': gate, 'approval': ModuleType('approval'), 'approval.prompt': gate}):
                         result = json.loads(handler({'action': 'set_' + field, 'channel': CHANNEL,
                                                      field: 'new', 'explicit_user_request': 'Change it now.'}))
                     prompt.assert_called_once()

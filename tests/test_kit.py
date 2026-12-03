@@ -71,8 +71,12 @@ class SlackNamespace(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("HERMES_AGENT_DIR"), "needs a Hermes checkout")
     def test_adapter_subcommand_mapping(self):
         sys.path.insert(0, os.environ["HERMES_AGENT_DIR"])
-        from plugins.platforms.slack.adapter import SlackAdapter
-        text = lambda t: SlackAdapter._slash_command_text(ns.to_builtin({"command": "/hermes-alice", "text": t}))
+        try:  # Hermes >= 0.23 moved it to a module-level helper
+            from plugins.platforms.slack.adapter_slash_payload import slash_command_text
+        except ImportError:
+            from plugins.platforms.slack.adapter import SlackAdapter
+            slash_command_text = SlackAdapter._slash_command_text
+        text = lambda t: slash_command_text(ns.to_builtin({"command": "/hermes-alice", "text": t}))
         self.assertEqual(text("new"), "/new")
         self.assertEqual(text("model x"), "/model x")
         self.assertEqual(text("hello there"), "hello there")

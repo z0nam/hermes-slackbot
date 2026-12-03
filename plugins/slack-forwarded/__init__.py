@@ -1,10 +1,14 @@
 """Opt-in, instance-local shim for Slack shared-message attachments.
 
+On Hermes >= 0.23 the adapter renders forwards itself; then this only drops malformed
+preview attachments so one bad entry cannot erase the sender's text.
+
 No API calls or global patches. All attachment content is untrusted quoted data.
 This intentionally uses a private adapter method; restart after enable/disable.
 """
 import logging
 import re
+import sys
 
 logger = logging.getLogger(__name__)
 MAX_QUOTE_CHARS = 4000
@@ -82,8 +86,17 @@ def _quote(attachment, limit=MAX_QUOTE_CHARS):
     return header + '\n' + clipped + ending
 
 
+def _core_handles_forwards(adapter):
+    """Hermes >= 0.23 renders is_share forwards itself (adapter_forwarded, 8000-char budget)."""
+    module = sys.modules.get(getattr(type(adapter), '__module__', ''))
+    return callable(getattr(module, 'append_forwards', None))
+
+
 def _slack_factory(app, adapter):
     """Install once per adapter; leave SDK listeners, routing and class untouched."""
+    native = _core_handles_forwards(adapter)
+    if native:
+        logger.info('slack-forwarded: Hermes renders forwards natively; only guarding preview attachments')
     original = getattr(adapter, '_append_link_unfurls', None)
     if not callable(original):
         logger.warning('slack-forwarded: compatible attachment method unavailable; plugin inactive')
@@ -101,7 +114,12 @@ def _slack_factory(app, adapter):
         for attachment in attachments:
             if not isinstance(attachment, dict):
                 continue
-            if attachment.get('is_msg_unfurl') is True and attachment.get('is_share') is True:
+            if native:
+                # Hermes quotes forwards and linked messages itself; pass them through untouched.
+                if attachment.get('is_share') or attachment.get('is_msg_unfurl'):
+                    normal.append(attachment)
+                    continue
+            elif attachment.get('is_msg_unfurl') is True and attachment.get('is_share') is True:
                 quote = _quote(attachment)
                 if not quote or quote in seen:
                     continue
