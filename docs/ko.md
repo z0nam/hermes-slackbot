@@ -103,3 +103,17 @@ python scripts\remind.py "in 30m" "회의 자료 출력"
 - 예약 확인 주기 때문에 정한 시각보다 1분쯤 늦게 올 수 있습니다.
 - 보냈는지는 `gateway.log`가 아니라 `agent.log`에 남습니다("delivered to slack:…"). `hermes cron list`에서 사라졌으면 실행된 것입니다.
 - 슬랙 MCP의 예약 메시지로 내 DM에 리마인더를 보내면 'Claude' 앱을 거쳐서 "에이전트는 DM 시작 부분에만 추가할 수 있습니다" 안내가 뜹니다. 리마인더는 이 방법을 쓰세요.
+
+## 생존 신호 (관리자용)
+
+슬랙은 키트 봇을 늘 '온라인'으로 표시해서(`always_online`) 봇이 실제로 살아 있는지 알 수 없습니다. 그래서 각 봇이 30분마다 관리자 비공개 채널 `#hermes-health` 의 자기 줄을 고쳐 씁니다. 시각이 멈춘 줄은 그 PC의 게이트웨이가 꺼진 것입니다.
+
+```powershell
+python scripts\heartbeat.py install     # 등록(다시 실행하면 갱신)
+python scripts\heartbeat.py status
+python scripts\heartbeat.py uninstall
+```
+
+- 나가는 정보: 봇 이름, 시각, Hermes·키트 버전. 대화 내용·토큰은 보내지 않습니다.
+- 봇이 채널에 초대돼 있어야 합니다. 초대 전에는 아무 일도 하지 않습니다.
+- 결과는 어디로도 전달하지 않아(`--deliver local`) 주인 DM에 알림이 가지 않습니다.
