@@ -64,7 +64,8 @@ class Beat(unittest.TestCase):
                                  {"id": "G_HEALTH", "name": "hermes-health"}]},
                              "chat.postMessage": {"ok": True, "ts": "111.222"}})
         self.assertEqual(out, "posted")
-        self.assertEqual(json.loads(self.state.read_text()), {"channel": "G_HEALTH", "ts": "111.222"})
+        self.assertEqual(json.loads(self.state.read_text()),
+                         {"name": "hermes-health", "channel": "G_HEALTH", "ts": "111.222"})
         self.assertIn("*Hermes-alice*", self.calls[-1][1]["text"])
 
     def test_next_beat_edits_same_message(self):
@@ -86,6 +87,15 @@ class Beat(unittest.TestCase):
         out = self.run_beat({"chat.update": {"ok": False, "error": "not_in_channel"}})
         self.assertEqual(out, "error:not_in_channel")
         self.assertFalse(self.state.exists())
+
+    def test_changed_channel_name_drops_cached_target(self):
+        self.state.write_text(json.dumps({"name": "hermes-health", "channel": "G_OLD", "ts": "111.222"}))
+        self.conf["channel_name"] = "new-health"
+        out = self.run_beat({"conversations.list": {"ok": True, "channels": [{"id": "G_NEW", "name": "new-health"}]},
+                             "chat.postMessage": {"ok": True, "ts": "555.666"}})
+        self.assertEqual(out, "posted")
+        self.assertNotIn("chat.update", [c[0] for c in self.calls])
+        self.assertEqual(json.loads(self.state.read_text())["channel"], "G_NEW")
 
     def test_not_invited_is_quiet_noop(self):
         out = self.run_beat({"conversations.list": {"ok": True, "channels": []}})

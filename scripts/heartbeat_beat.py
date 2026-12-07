@@ -87,8 +87,11 @@ def beat(conf: dict, state_path: Path, now: int | None = None) -> str:
     token = env_value(env_path, "SLACK_BOT_TOKEN")
     if not token:
         return "no-token"
+    name = conf.get("channel_name") or "hermes-health"
     state = load(state_path)
-    channel = state.get("channel") or find_channel(token, conf.get("channel_name") or "hermes-health")
+    if state.get("name", "hermes-health") != name:  # install --channel changed the target
+        state = {}
+    channel = state.get("channel") or find_channel(token, name)
     if not channel:
         return "no-channel"
     text = line_text(bot_label(env_path), int(now or time.time()), conf.get("versions") or "")
@@ -106,7 +109,7 @@ def beat(conf: dict, state_path: Path, now: int | None = None) -> str:
     if not r.get("ok"):
         return "error:" + str(r.get("error"))
     try:
-        state_path.write_text(json.dumps({"channel": channel, "ts": r.get("ts")}), encoding="utf-8")
+        state_path.write_text(json.dumps({"name": name, "channel": channel, "ts": r.get("ts")}), encoding="utf-8")
     except OSError:
         pass
     return "posted"
