@@ -200,6 +200,15 @@ def _slack_factory(app, adapter, base_name=''):
             return False
         return True
 
+    def _recovered_message_matches(entry, reply_to, metadata):
+        entry_msg = entry.get('message_id')
+        if not entry_msg:
+            return False
+        md_msg = (metadata or {}).get('message_id')
+        if md_msg is not None:
+            return md_msg == entry_msg
+        return reply_to == entry_msg
+
     async def post(chat_id, team_id, content, formatted, thread_ts):
         final = _delivery.get()
         name = None
@@ -243,7 +252,10 @@ def _slack_factory(app, adapter, base_name=''):
                     for entry in _pending:
                         if entry.get('in_flight'):
                             continue
-                        if local_turn is not None and not _local_matches(local_turn, entry):
+                        if local_turn is not None:
+                            if not _local_matches(local_turn, entry):
+                                continue
+                        elif not _recovered_message_matches(entry, reply_to, metadata):
                             continue
                         if _route_matches(entry, chat_id, text, reply_to, metadata):
                             entry['in_flight'] = True

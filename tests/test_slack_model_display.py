@@ -340,3 +340,48 @@ class ModelDisplay(unittest.IsolatedAsyncioTestCase):
         await contextvars.Context().run(
             asyncio.create_task, adapter.send('offline-channel', 'leak', reply_to='12.0', metadata=md))
         self.assertNotIn('username', payloads[-1][1])
+
+    async def test_recovered_delivery_requires_matching_message_identity(self):
+        module, hooks, adapter, payloads, event = await self.harness()
+        event.source.scope_id = 'offline-team'
+        event.source.thread_id = '10.0'
+        env_map = {
+            'HERMES_SESSION_PLATFORM': 'slack',
+            'HERMES_SESSION_CHAT_ID': 'offline-channel',
+            'HERMES_SESSION_SCOPE_ID': 'offline-team',
+            'HERMES_SESSION_THREAD_ID': '10.0',
+            'HERMES_SESSION_MESSAGE_ID': '',
+        }
+        turn_ev: contextvars.ContextVar[Any] = contextvars.ContextVar('HERMES_SESSION_TURN_EVENT', default=None)
+        fake_sc = NS(bound_session_env=lambda k: env_map.get(k, ''), _SESSION_TURN_EVENT=turn_ev)
+
+        async def drain_task(msg_id, sid, model, text):
+            env_map['HERMES_SESSION_MESSAGE_ID'] = msg_id
+            turn_ev.set(NS(message_id=msg_id, source=event.source))
+            hooks['pre_api_request'](session_id=sid, platform='slack', turn_id=sid)
+            hooks['post_api_request'](session_id=sid, platform='slack', turn_id=sid,
+                                      response_model=model, assistant_message=NS(content=text))
+            hooks['post_llm_call'](session_id=sid, platform='slack', turn_id=sid, assistant_response=text)
+
+        with patch.dict('sys.modules', {'gateway.session_context': fake_sc}):
+            await contextvars.Context().run(
+                asyncio.create_task, drain_task('11.0', 'fifo-11', 'model-11', 'identical'))
+            await contextvars.Context().run(
+                asyncio.create_task, drain_task('12.0', 'fifo-12', 'model-12', 'identical'))
+
+        md = {'notify': True, 'slack_team_id': 'offline-team', 'thread_id': '10.0'}
+        # No message identity on recovered send -> fail closed, keep both pending.
+        await contextvars.Context().run(
+            asyncio.create_task, adapter.send('offline-channel', 'identical', reply_to=None, metadata=md))
+        self.assertNotIn('username', payloads[-1][1])
+
+        # Recovered send for 12.0 gets model-12 (not earlier 11.0), leaving 11.0 intact.
+        await contextvars.Context().run(
+            asyncio.create_task,
+            adapter.send('offline-channel', 'identical', reply_to='12.0', metadata={**md, 'message_id': '12.0'}))
+        self.assertEqual(payloads[-1][1].get('username'), 'Hermes-example (model-12)')
+
+        # Now recovered send for 11.0 still gets model-11.
+        await contextvars.Context().run(
+            asyncio.create_task, adapter.send('offline-channel', 'identical', reply_to='11.0', metadata=md))
+        self.assertEqual(payloads[-1][1].get('username'), 'Hermes-example (model-11)')
