@@ -1,9 +1,11 @@
 """Offline per-response name tests; no network, real SDK in compatibility mode."""
 import asyncio
+import contextvars
 import importlib.util
 import os
 from pathlib import Path
 from types import SimpleNamespace as NS
+from typing import Any
 import unittest
 from unittest.mock import patch
 
@@ -241,3 +243,145 @@ class ModelDisplay(unittest.IsolatedAsyncioTestCase):
                                      assistant_message=NS(content='hello'))
         await adapter.send('offline-channel', 'hello', metadata={'notify': True})
         self.assertNotIn('username', payloads[-1][1])
+
+    async def test_fifo_drain_task_without_pre_dispatch_attributes_ingress_delivery(self):
+        module, hooks, adapter, payloads, event = await self.harness()
+        event.source.scope_id = 'offline-team'
+        event.source.thread_id = '10.0'
+        event.message_id = '11.0'
+        await hooks['pre_gateway_dispatch'](event=event)
+
+        env_map = {
+            'HERMES_SESSION_PLATFORM': 'slack',
+            'HERMES_SESSION_CHAT_ID': 'offline-channel',
+            'HERMES_SESSION_SCOPE_ID': 'offline-team',
+            'HERMES_SESSION_THREAD_ID': '10.0',
+            'HERMES_SESSION_MESSAGE_ID': '11.0',
+        }
+        turn_ev: contextvars.ContextVar[Any] = contextvars.ContextVar('HERMES_SESSION_TURN_EVENT', default=None)
+        fake_sc = NS(bound_session_env=lambda k: env_map.get(k, ''), _SESSION_TURN_EVENT=turn_ev)
+
+        async def drain_task():
+            # Separate task context: pre_gateway_dispatch did NOT run here.
+            turn_ev.set(NS(message_id='11.0', source=event.source))
+            await asyncio.to_thread(hooks['pre_api_request'], session_id='fifo-1', platform='slack', turn_id='t1')
+            await asyncio.to_thread(hooks['post_api_request'], session_id='fifo-1', platform='slack', turn_id='t1',
+                                    response_model='gemini-4-neon', assistant_message=NS(content='fifo reply'))
+            await asyncio.to_thread(hooks['post_llm_call'], session_id='fifo-1', platform='slack', turn_id='t1',
+                                    assistant_response='fifo reply')
+
+        with patch.dict('sys.modules', {'gateway.session_context': fake_sc}):
+            await contextvars.Context().run(asyncio.create_task, drain_task())
+
+        md = {'notify': True, 'slack_team_id': 'offline-team', 'thread_id': '10.0'}
+        await adapter.send('offline-channel', 'fifo reply', reply_to='11.0', metadata=md)
+        self.assertEqual(payloads[-1][1].get('username'), 'Hermes-example (gemini-4-neon)')
+        # Consumed once.
+        await adapter.send('offline-channel', 'fifo reply', reply_to='11.0', metadata=md)
+        self.assertNotIn('username', payloads[-1][1])
+
+    async def test_fifo_drain_preserves_message_isolation_retry_and_recovered_delivery(self):
+        module, hooks, adapter, payloads, event = await self.harness()
+        event.source.scope_id = 'offline-team'
+        event.source.thread_id = '10.0'
+        event.message_id = '11.0'
+        await hooks['pre_gateway_dispatch'](event=event)
+
+        env_map = {
+            'HERMES_SESSION_PLATFORM': 'slack',
+            'HERMES_SESSION_CHAT_ID': 'offline-channel',
+            'HERMES_SESSION_SCOPE_ID': 'offline-team',
+            'HERMES_SESSION_THREAD_ID': '10.0',
+            'HERMES_SESSION_MESSAGE_ID': '12.0',  # different message in same thread
+        }
+        turn_ev: contextvars.ContextVar[Any] = contextvars.ContextVar('HERMES_SESSION_TURN_EVENT', default=None)
+        fake_sc = NS(bound_session_env=lambda k: env_map.get(k, ''), _SESSION_TURN_EVENT=turn_ev)
+
+        async def drain_task(msg_id, sid, model, text):
+            env_map['HERMES_SESSION_MESSAGE_ID'] = msg_id
+            turn_ev.set(NS(message_id=msg_id, source=event.source))
+            hooks['pre_api_request'](session_id=sid, platform='slack', turn_id=sid)
+            hooks['post_api_request'](session_id=sid, platform='slack', turn_id=sid,
+                                      response_model=model, assistant_message=NS(content=text))
+            hooks['post_llm_call'](session_id=sid, platform='slack', turn_id=sid, assistant_response=text)
+
+        with patch.dict('sys.modules', {'gateway.session_context': fake_sc}):
+            await contextvars.Context().run(
+                asyncio.create_task, drain_task('12.0', 'fifo-other', 'other-model', 'same text'))
+
+        md = {'notify': True, 'slack_team_id': 'offline-team', 'thread_id': '10.0'}
+        # Task A (message 11.0) must NOT steal message 12.0's pending attribution.
+        await adapter.send('offline-channel', 'same text', reply_to='11.0', metadata=md)
+        self.assertNotIn('username', payloads[-1][1])
+
+        # Recovered/no-waiter delivery (no _turn ContextVar) with matching route + retry.
+        async def recovered_deliver():
+            adapter.send_success = False
+            res1 = await adapter.send('offline-channel', 'same text', reply_to='12.0', metadata=md)
+            self.assertFalse(res1.success)
+            adapter.send_success = True
+            res2 = await adapter.send('offline-channel', 'same text', reply_to='12.0', metadata=md)
+            self.assertTrue(res2.success)
+
+        await contextvars.Context().run(asyncio.create_task, recovered_deliver())
+        self.assertEqual([b.get('username') for _, b in payloads[-2:]],
+                         ['Hermes-example (other-model)', 'Hermes-example (other-model)'])
+
+        # Unbound session_context fails closed.
+        empty_sc = NS(bound_session_env=lambda k: '', _SESSION_TURN_EVENT=turn_ev)
+        async def unbound_drain():
+            hooks['pre_api_request'](session_id='unbound', platform='slack', turn_id='u1')
+            hooks['post_api_request'](session_id='unbound', platform='slack', turn_id='u1',
+                                      response_model='leak-model', assistant_message=NS(content='leak'))
+            hooks['post_llm_call'](session_id='unbound', platform='slack', turn_id='u1', assistant_response='leak')
+
+        with patch.dict('sys.modules', {'gateway.session_context': empty_sc}):
+            await contextvars.Context().run(asyncio.create_task, unbound_drain())
+        await contextvars.Context().run(
+            asyncio.create_task, adapter.send('offline-channel', 'leak', reply_to='12.0', metadata=md))
+        self.assertNotIn('username', payloads[-1][1])
+
+    async def test_recovered_delivery_requires_matching_message_identity(self):
+        module, hooks, adapter, payloads, event = await self.harness()
+        event.source.scope_id = 'offline-team'
+        event.source.thread_id = '10.0'
+        env_map = {
+            'HERMES_SESSION_PLATFORM': 'slack',
+            'HERMES_SESSION_CHAT_ID': 'offline-channel',
+            'HERMES_SESSION_SCOPE_ID': 'offline-team',
+            'HERMES_SESSION_THREAD_ID': '10.0',
+            'HERMES_SESSION_MESSAGE_ID': '',
+        }
+        turn_ev: contextvars.ContextVar[Any] = contextvars.ContextVar('HERMES_SESSION_TURN_EVENT', default=None)
+        fake_sc = NS(bound_session_env=lambda k: env_map.get(k, ''), _SESSION_TURN_EVENT=turn_ev)
+
+        async def drain_task(msg_id, sid, model, text):
+            env_map['HERMES_SESSION_MESSAGE_ID'] = msg_id
+            turn_ev.set(NS(message_id=msg_id, source=event.source))
+            hooks['pre_api_request'](session_id=sid, platform='slack', turn_id=sid)
+            hooks['post_api_request'](session_id=sid, platform='slack', turn_id=sid,
+                                      response_model=model, assistant_message=NS(content=text))
+            hooks['post_llm_call'](session_id=sid, platform='slack', turn_id=sid, assistant_response=text)
+
+        with patch.dict('sys.modules', {'gateway.session_context': fake_sc}):
+            await contextvars.Context().run(
+                asyncio.create_task, drain_task('11.0', 'fifo-11', 'model-11', 'identical'))
+            await contextvars.Context().run(
+                asyncio.create_task, drain_task('12.0', 'fifo-12', 'model-12', 'identical'))
+
+        md = {'notify': True, 'slack_team_id': 'offline-team', 'thread_id': '10.0'}
+        # No message identity on recovered send -> fail closed, keep both pending.
+        await contextvars.Context().run(
+            asyncio.create_task, adapter.send('offline-channel', 'identical', reply_to=None, metadata=md))
+        self.assertNotIn('username', payloads[-1][1])
+
+        # Recovered send for 12.0 gets model-12 (not earlier 11.0), leaving 11.0 intact.
+        await contextvars.Context().run(
+            asyncio.create_task,
+            adapter.send('offline-channel', 'identical', reply_to='12.0', metadata={**md, 'message_id': '12.0'}))
+        self.assertEqual(payloads[-1][1].get('username'), 'Hermes-example (model-12)')
+
+        # Now recovered send for 11.0 still gets model-11.
+        await contextvars.Context().run(
+            asyncio.create_task, adapter.send('offline-channel', 'identical', reply_to='11.0', metadata=md))
+        self.assertEqual(payloads[-1][1].get('username'), 'Hermes-example (model-11)')

@@ -28,7 +28,7 @@ class ModelDisplayCompatibility(unittest.TestCase):
                    'PYTHONPATH': str(source), 'TMPDIR': str(home),
                    'HERMES_ENABLE_PROJECT_PLUGINS': 'false'}
             code = '''
-import asyncio, json, logging
+import asyncio, contextvars, json, logging
 from types import SimpleNamespace as NS
 try:
     from slack_sdk.web.async_client import AsyncWebClient
@@ -100,7 +100,9 @@ async def turn(sid, model, text, delivery_text=None):
                 invoke_hook('post_api_request', session_id='child', platform='slack', turn_id='child-'+sid,
                             response_model='wrong-child-model', assistant_message=NS(content=text))
             # Exercise Hermes' actual output-finalization dispatch, not just our callback.
-            _apply_output_hooks(NS(session_id=sid, model='configured-not-serving'), text,
+            _apply_output_hooks(NS(session_id=sid, model='configured-not-serving',
+                _iters_since_skill=0, _turns_since_memory=0,
+                _skill_nudge_interval=0, _memory_nudge_interval=0), text,
                 logging.getLogger('offline'), platform='slack', effective_task_id=sid,
                 turn_id=sid, original_user_message='offline input', messages=[])
         await asyncio.to_thread(worker)
@@ -131,7 +133,9 @@ async def scoped_routes():
             invoke_hook('pre_api_request', session_id=sid, platform='slack', turn_id=sid)
             invoke_hook('post_api_request', session_id=sid, platform='slack', turn_id=sid,
                 response_model='provider/route-model', assistant_message=NS(content='route final'))
-            _apply_output_hooks(NS(session_id=sid, model='configured-not-serving'), 'route final',
+            _apply_output_hooks(NS(session_id=sid, model='configured-not-serving',
+                _iters_since_skill=0, _turns_since_memory=0,
+                _skill_nudge_interval=0, _memory_nudge_interval=0), 'route final',
                 logging.getLogger('offline'), platform='slack', effective_task_id=sid,
                 turn_id=sid, original_user_message=event.text, messages=[])
             # The gateway stamps both workspace aliases, ingress thread and message id.
@@ -188,7 +192,10 @@ async def main():
             asyncio.run_coroutine_threadsafe(adapter.send('C_OFFLINE', args[2]), loop).result(5)
         message = NS(content='ordered final', tool_calls=None, finish_reason='stop')
         agent = NS(session_id='ordered', platform='slack', model='configured-not-serving',
+            _iters_since_skill=0, _turns_since_memory=0,
+            _skill_nudge_interval=0, _memory_nudge_interval=0,
             provider='offline', base_url='', api_mode='chat_completions', quiet_mode=True,
+            _extract_reasoning=lambda m: m.content,
             tool_progress_callback=progress, _get_transport=lambda: NS(normalize_response=lambda r: message),
             _api_response_payload_for_hook=lambda *a, **k: {},
             _usage_summary_for_api_request_hook=lambda r: {})
@@ -253,7 +260,9 @@ async def main():
     assert draft.success, draft
     invoke_hook('post_api_request', session_id='stream-session', platform='slack', turn_id='stream-turn',
                 response_model='gpt-6.1-sol', assistant_message=NS(content='native done'))
-    _apply_output_hooks(NS(session_id='stream-session', model='configured-not-serving'), 'native done',
+    _apply_output_hooks(NS(session_id='stream-session', model='configured-not-serving',
+        _iters_since_skill=0, _turns_since_memory=0,
+        _skill_nudge_interval=0, _memory_nudge_interval=0), 'native done',
         logging.getLogger('offline'), platform='slack', effective_task_id='stream-session',
         turn_id='stream-turn', original_user_message='offline input', messages=[])
     final = await adapter.send('C_OFFLINE', 'native done', metadata={'thread_id': '10.0', 'notify': True})
@@ -264,7 +273,39 @@ async def main():
     assert all('username' not in b for m,b in native), native
     await adapter.send('C_OFFLINE', 'native done', metadata={'notify': True})  # must not reuse evidence
     assert 'username' not in client.requests[-1][1]
+    # Durable FIFO cross-task path (Hermes >= 0.23.6): pre_gateway_dispatch runs
+    # in the ingress task, LLM hooks run in a separate drain task without
+    # pre_gateway_dispatch, and adapter.send runs back in the ingress task.
+    fifo_src = adapter.build_source(chat_id='C_OFFLINE', chat_type='group',
+        user_id='U_OFFLINE', scope_id='T_OFFLINE', thread_id='50.0', message_id='51.0')
+    fifo_event = MessageEvent(text='fifo input', source=fifo_src, message_id='51.0')
+    await ainvoke_hook('pre_gateway_dispatch', event=fifo_event)
+    async def fifo_drain():
+        tokens = set_session_vars(platform='slack', chat_id='C_OFFLINE',
+            scope_id='T_OFFLINE', thread_id='50.0', message_id='51.0',
+            session_id='fifo-session', turn_event=fifo_event)
+        try:
+            def fifo_worker():
+                invoke_hook('pre_api_request', session_id='fifo-session', platform='slack', turn_id='fifo-t1')
+                invoke_hook('post_api_request', session_id='fifo-session', platform='slack', turn_id='fifo-t1',
+                            response_model='gemini-4-neon', assistant_message=NS(content='fifo final'))
+                _apply_output_hooks(NS(session_id='fifo-session', model='configured-not-serving',
+                    _iters_since_skill=0, _turns_since_memory=0,
+                    _skill_nudge_interval=0, _memory_nudge_interval=0), 'fifo final',
+                    logging.getLogger('offline'), platform='slack', effective_task_id='fifo-session',
+                    turn_id='fifo-t1', original_user_message='fifo input', messages=[])
+            await asyncio.to_thread(fifo_worker)
+        finally:
+            clear_session_vars(tokens)
+    await contextvars.Context().run(asyncio.create_task, fifo_drain())
+    fifo_md = {'notify': True, 'slack_team_id': 'T_OFFLINE', 'thread_id': '50.0'}
+    start = len(client.requests)
+    fifo_res = await adapter.send('C_OFFLINE', 'fifo final', reply_to='51.0', metadata=fifo_md)
+    assert fifo_res.success, fifo_res
+    fifo_posts = [b for m, b in client.requests[start:] if m == 'chat.postMessage']
+    assert len(fifo_posts) == 1 and fifo_posts[0].get('username') == 'Hermes-example (gemini-4-neon)', fifo_posts
     print(json.dumps({'discovered': True, 'sdk_payloads': True, 'session_isolation': True,
+                      'fifo_cross_task': True,
                       'real_intake_callback_order': True, 'gateway_sanitization': True,
                       'scoped_reply_route_cases': route_cases,
                       'child_isolation': True, 'block_retry': True, 'chunks': len(chunks),
